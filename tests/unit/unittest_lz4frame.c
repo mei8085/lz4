@@ -1002,6 +1002,73 @@ TEST(decompress_resetAfterError)
     ASSERT_MEMEQ(decoded, src, srcSize);
 }
 
+/* after a decoding error, the context remains failed :
+ * subsequent calls return the same error, without consuming input nor producing output, whatever the arguments ;
+ * LZ4F_getFrameInfo() reports the same error too ;
+ * LZ4F_resetDecompressionContext() makes the context usable again */
+TEST(decompress_errorIsSticky)
+{
+    size_t const srcSize = 2 MB;
+    const char* const src = (const char*)UT_sample(srcSize);
+    char* const decoded = (char*)UT_malloc(srcSize);
+    char* const nextOut = (char*)UT_malloc(srcSize);
+    LZ4F_dctx* const dctx = newDctx();
+    LZ4F_preferences_t prefs = LZ4F_INIT_PREFERENCES;
+    size_t const capacity = LZ4F_compressFrameBound(srcSize, &prefs);
+    char* const frame = (char*)UT_malloc(capacity);
+    char* const corrupted = (char*)UT_malloc(capacity);
+    size_t frameSize, cSize, dSize, r, k;
+    LZ4F_frameInfo_t frameInfo;
+    prefs.frameInfo.blockSizeID = LZ4F_max64KB;
+    prefs.frameInfo.blockChecksumFlag = LZ4F_blockChecksumEnabled;
+    frameSize = LZ4F_OK(LZ4F_compressFrame(frame, capacity, src, srcSize, &prefs));
+    ASSERT(frameSize > 48);
+    memcpy(corrupted, frame, frameSize);
+    corrupted[LZ4F_HEADER_SIZE_MIN + LZ4F_BLOCK_HEADER_SIZE + 10] ^= 0x01;   /* payload of the 1st block */
+
+    /* the error is reported once, after consuming part of the input: bytes remain */
+    cSize = frameSize;
+    dSize = srcSize;
+    r = LZ4F_decompress(dctx, decoded, &dSize, corrupted, &cSize, NULL);
+    ASSERT(LZ4F_isError(r));
+    ASSERT(cSize < frameSize);
+
+    /* subsequent calls : same error, untouched input and output, whatever the sizes */
+    memset(nextOut, 0xA5, srcSize);
+    {   static const size_t dSizes[] = { 0, 1000, 2 MB };   /* 2 MB : the whole srcSize */
+        for (k = 0; k < ARRAY_SIZE(dSizes); k++) {
+            size_t cSize2 = (k == 0) ? frameSize - cSize : frameSize;   /* remaining, then all of it */
+            size_t dSize2 = dSizes[k];
+            ASSERT_EQ(LZ4F_decompress(dctx, nextOut, &dSize2, corrupted, &cSize2, NULL), r);
+            ASSERT_EQ(cSize2, 0);
+            ASSERT_EQ(dSize2, 0);
+    }   }
+    {   size_t n;   /* output untouched */
+        for (n = 0; n < srcSize; n++) ASSERT_MSG(nextOut[n] == (char)0xA5, "byte %u was overwritten", (unsigned)n);
+    }
+    /* 0-size input and output, and NULL buffers, report the same error too */
+    {   size_t zero = 0;
+        ASSERT_EQ(LZ4F_decompress(dctx, NULL, &zero, NULL, &zero, NULL), r);
+    }
+    /* the frame information is no longer available */
+    {   size_t size = frameSize;
+        memset(&frameInfo, 0, sizeof(frameInfo));
+        ASSERT_EQ((size_t)LZ4F_getFrameInfo(dctx, &frameInfo, corrupted, &size), r);
+        ASSERT_EQ(size, 0);
+    }
+
+    /* a reset makes the context usable again : the same corrupted frame fails the same way */
+    LZ4F_resetDecompressionContext(dctx);
+    cSize = frameSize;
+    dSize = srcSize;
+    ASSERT_EQ(LZ4F_decompress(dctx, decoded, &dSize, corrupted, &cSize, NULL), r);
+    ASSERT(cSize < frameSize);
+    /* ... and a valid frame decodes correctly, by segments */
+    LZ4F_resetDecompressionContext(dctx);
+    ASSERT_EQ(decompressBySegments(dctx, decoded, srcSize, frame, frameSize, 1 /* byte after byte */), srcSize);
+    ASSERT_MEMEQ(decoded, src, srcSize);
+}
+
 /* #1227 : after a reset, an unfinished session doesn't affect the next frame */
 TEST(decompress_resetUnfinishedFrame)
 {

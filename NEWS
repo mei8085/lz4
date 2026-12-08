@@ -1,5 +1,6 @@
 v1.11.2
 fix  : `lz4 -l` started a thread per core at once, and could fail under a limit of processes, notably from standard input (since v1.10.0)
+api  : after a decoding error, `LZ4F_decompress()` keeps returning the same error, without consuming input nor producing output, until `LZ4F_resetDecompressionContext()`
 
 v1.11.1
 fix  : `LZ4_resetStreamHC()` could write out of bounds at levels >= 10, on a state containing garbage (since v1.11.0)

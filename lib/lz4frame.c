@@ -2730,6 +2730,7 @@ struct LZ4F_dctx_s {
     LZ4F_frameInfo_t frameInfo;
     U32    version;
     dStage_t dStage;
+    size_t dError;   /* sticky decoding error : 0, or the error reported by LZ4F_decompress() until a reset */
     U64    frameRemainingSize;
     size_t maxBlockSize;
     size_t tmpOutBufferCapacity;
@@ -2805,6 +2806,7 @@ void LZ4F_resetDecompressionContext(LZ4F_dctx* dctx)
 {
     DEBUGLOG(5, "LZ4F_resetDecompressionContext");
     dctx->dStage = dstage_getFrameHeader;
+    dctx->dError = 0;
     dctx->dict = NULL;
     dctx->dictSize = 0;
     dctx->skipBlockChecksum = 0;
@@ -2965,6 +2967,12 @@ LZ4F_errorCode_t LZ4F_getFrameInfo(LZ4F_dctx* dctx,
     assert(dctx != NULL);
     RETURN_ERROR_IF(frameInfoPtr == NULL, parameter_null);
     RETURN_ERROR_IF(srcSizePtr == NULL, parameter_null);
+
+    if (dctx->dError != 0) {
+        /* decoding previously failed : report the same error, without consuming input */
+        *srcSizePtr = 0;
+        return dctx->dError;
+    }
 
     LZ4F_STATIC_ASSERT(dstage_getFrameHeader < dstage_storeFrameHeader);
     if (dctx->dStage > dstage_storeFrameHeader) {
@@ -3195,6 +3203,12 @@ size_t LZ4F_decompress(LZ4F_dctx* dctx,
     *srcSizePtr = 0;
     *dstSizePtr = 0;
     assert(dctx != NULL);
+    if (dctx->dError != 0) {
+        /* decoding previously failed : report the same error, without consuming input nor producing output.
+         * Only LZ4F_resetDecompressionContext() makes the context usable again. */
+        DEBUGLOG(5, "LZ4F_decompress: failure remains sticky");
+        return dctx->dError;
+    }
     if (decompressOptionsPtr->skipChecksums) {   /* once set, disable for the remainder of the frame */
         dctx->skipBlockChecksum = 1;
         dctx->skipContentChecksum = 1;
@@ -3247,8 +3261,8 @@ size_t LZ4F_decompress(LZ4F_dctx* dctx,
                     + ((dctx->frameInfo.blockMode==LZ4F_blockLinked) ? 128 KB : 0);
                 if ( (tmpInNeeded > dctx->tmpInCapacity)
                   || (tmpOutNeeded > dctx->tmpOutBufferCapacity) ) {   /* tmp buffers too small */
-                    /* capacities remain 0 until allocation succeeds,
-                     * so that allocation will be re-attempted on next entry */
+                    /* capacities remain 0 until allocation succeeds, so that the context is coherent
+                     * if allocation fails : after a reset, allocation is attempted again */
                     LZ4F_free(dctx->tmpIn, dctx->cmem);
                     dctx->tmpInCapacity = 0;
                     dctx->tmpIn = (BYTE*)LZ4F_malloc(tmpInNeeded, dctx->cmem);
@@ -3572,6 +3586,12 @@ size_t LZ4F_decompress(LZ4F_dctx* dctx,
 _output:   /* also on error : report progress, but do not preserve history for reuse */
     *srcSizePtr = (size_t)(srcPtr - srcStart);
     *dstSizePtr = dstStart ? (size_t)(dstPtr - dstStart) : 0;
+    if (LZ4F_isError(nextSrcSizeHint)) {
+        /* the context becomes unusable : subsequent calls report the same error,
+         * without consuming input nor producing output, until a reset */
+        dctx->dError = nextSrcSizeHint;
+        DEBUGLOG(4, "LZ4F_decompress: error (%s) is now sticky", LZ4F_getErrorName(nextSrcSizeHint));
+    }
     return nextSrcSizeHint;
 }
 
@@ -3586,7 +3606,7 @@ size_t LZ4F_decompress_usingDict(LZ4F_dctx* dctx,
                        const void* dict, size_t dictSize,
                        const LZ4F_decompressOptions_t* decompressOptionsPtr)
 {
-    if (dctx->dStage <= dstage_init) {
+    if (dctx->dError == 0 && dctx->dStage <= dstage_init) {
         dctx->dict = (const BYTE*)dict;
         dctx->dictSize = dictSize;
     }
