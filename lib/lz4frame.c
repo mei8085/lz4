@@ -2744,7 +2744,11 @@ struct LZ4F_dctx_s {
     size_t tmpOutSize;
     size_t tmpOutStart;
     XXH32_state_t xxh;
-    XXH32_state_t blockChecksum;
+    XXH32_state_t blockChecksum;   /* streaming fallback when an uncompressed block is delivered over several calls */
+    size_t directBlockSize;        /* size of the uncompressed block being copied in dstage_copyDirect */
+    const BYTE* directBlockStartPtr; /* dst address where the block starts, valid within the call that copies it */
+    U32 directBlockCRC;            /* block checksum hashed in one pass, once the complete block is in dst */
+    int    directBlockSplit;       /* 1 once the uncompressed block spans several LZ4F_decompress() calls */
     int    skipBlockChecksum;
     int    skipContentChecksum;
     BYTE   header[LZ4F_HEADER_SIZE_MAX];
@@ -3195,8 +3199,18 @@ size_t LZ4F_decompress(LZ4F_dctx* dctx,
     *srcSizePtr = 0;
     *dstSizePtr = 0;
     assert(dctx != NULL);
-    if (decompressOptionsPtr->skipChecksums) {   /* once set, disable for the remainder of the frame */
+    /* selective checksum skipping : only enum values are accepted */
+    if (decompressOptionsPtr->blockChecksumVerification > LZ4F_skipChecksum
+     || decompressOptionsPtr->contentChecksumVerification > LZ4F_skipChecksum) {
+        RETURN_ERROR(parameter_invalid);
+    }
+    /* once a checksum is skipped, it stays disabled for the remainder of the frame */
+    if (decompressOptionsPtr->skipChecksums
+     || decompressOptionsPtr->blockChecksumVerification == LZ4F_skipChecksum) {
         dctx->skipBlockChecksum = 1;
+    }
+    if (decompressOptionsPtr->skipChecksums
+     || decompressOptionsPtr->contentChecksumVerification == LZ4F_skipChecksum) {
         dctx->skipContentChecksum = 1;
     }
 
@@ -3301,6 +3315,11 @@ size_t LZ4F_decompress(LZ4F_dctx* dctx,
                     dctx->tmpInTarget = nextCBlockSize;
                     DEBUGLOG(5, "next block is uncompressed (size %u)", (U32)nextCBlockSize);
                     if (dctx->frameInfo.blockChecksumFlag) {
+                        /* fast path hashes the complete block in one pass while it lands in dst
+                         * (dstage_copyDirect); blockChecksum stays ready for the split-block fallback */
+                        dctx->directBlockSize = nextCBlockSize;
+                        dctx->directBlockStartPtr = NULL;
+                        dctx->directBlockSplit = 0;
                         (void)XXH32_reset(&dctx->blockChecksum, 0);
                     }
                     dctx->dStage = dstage_copyDirect;
@@ -3325,8 +3344,17 @@ size_t LZ4F_decompress(LZ4F_dctx* dctx,
                     size_t const minBuffSize = MIN((size_t)(srcEnd-srcPtr), (size_t)(dstEnd-dstPtr));
                     sizeToCopy = MIN(dctx->tmpInTarget, minBuffSize);
                     memcpy(dstPtr, srcPtr, sizeToCopy);
-                    if (dctx->frameInfo.blockChecksumFlag && !dctx->skipBlockChecksum)
-                        (void)XXH32_update(&dctx->blockChecksum, srcPtr, sizeToCopy);
+                    if (dctx->frameInfo.blockChecksumFlag && !dctx->skipBlockChecksum) {
+                        if (dctx->directBlockStartPtr == NULL) {   /* first chunk of the block */
+                            dctx->directBlockStartPtr = dstPtr;
+                            if (sizeToCopy < dctx->directBlockSize) {
+                                /* block delivered over several calls : fall back to streaming */
+                                dctx->directBlockSplit = 1;
+                            }
+                        }
+                        if (dctx->directBlockSplit)
+                            (void)XXH32_update(&dctx->blockChecksum, srcPtr, sizeToCopy);
+                    }
                     if (dctx->frameInfo.contentChecksumFlag && !dctx->skipContentChecksum)
                         (void)XXH32_update(&dctx->xxh, srcPtr, sizeToCopy);
                     if (dctx->frameInfo.contentSize)
@@ -3342,10 +3370,17 @@ size_t LZ4F_decompress(LZ4F_dctx* dctx,
                     dstPtr += sizeToCopy;
                 }
                 if (sizeToCopy == dctx->tmpInTarget) {   /* all done */
-                    if (dctx->frameInfo.blockChecksumFlag)
+                    if (dctx->frameInfo.blockChecksumFlag) {
+                        /* hash the complete block while it is still in this call's dstBuffer;
+                         * split blocks already accumulated their checksum incrementally */
+                        if (!dctx->skipBlockChecksum && !dctx->directBlockSplit) {
+                            dctx->directBlockCRC = XXH32(dctx->directBlockStartPtr,
+                                                        dctx->directBlockSize, 0);
+                        }
                         dctx->dStage = dstage_getBlockChecksum;
-                    else
+                    } else {
                         dctx->dStage = dstage_getBlockHeader;  /* new block */
+                    }
                     break;
                 }
                 dctx->tmpInTarget -= sizeToCopy;  /* need to copy more */
@@ -3367,7 +3402,9 @@ size_t LZ4F_decompress(LZ4F_dctx* dctx,
             }
             if (!dctx->skipBlockChecksum) {
                 U32 const readCRC = LZ4F_readLE32(selectedIn);
-                U32 const calcCRC = XXH32_digest(&dctx->blockChecksum);
+                U32 const calcCRC = dctx->directBlockSplit
+                                  ? XXH32_digest(&dctx->blockChecksum)
+                                  : dctx->directBlockCRC;
 #ifndef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
                 DEBUGLOG(6, "compare block checksum");
                 if (readCRC != calcCRC) {

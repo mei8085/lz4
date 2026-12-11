@@ -1,3 +1,11 @@
+Unreleased
+api  : `LZ4F_decompressOptions_t` can skip block and content checksums independently,
+       via `blockChecksumVerification` and `contentChecksumVerification` (`LZ4F_verifyChecksum` / `LZ4F_skipChecksum`);
+       unrecognized values return `LZ4F_ERROR_parameter_invalid`, and a selected skip holds until the end of the frame.
+       `skipChecksums` keeps its previous "skip both" behavior.
+perf : uncompressed frame blocks compute their block checksum in a single XXH32 pass,
+       making full-checksum decompression faster and selective checksum skipping cheaper
+
 v1.11.2
 fix  : `lz4 -l` started a thread per core at once, and could fail under a limit of processes, notably from standard input (since v1.10.0)
 

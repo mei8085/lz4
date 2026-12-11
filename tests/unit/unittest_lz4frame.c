@@ -2405,6 +2405,191 @@ TEST(decompress_skipChecksums)
     }
 }
 
+/* block and content checksums can be skipped independently :
+ * the checksum that is still verified must reject a corrupted frame,
+ * and unknown option values are rejected as parameter errors */
+TEST(decompress_skipChecksums_independent)
+{
+    size_t const blockSize = 64 KB;
+    size_t const srcSize = 3 * blockSize;   /* 2nd block is stored uncompressed */
+    char* const src = (char*)UT_sample(srcSize);
+    char* const decoded = (char*)UT_malloc(srcSize);
+    LZ4F_dctx* const dctx = newDctx();
+    LZ4F_preferences_t prefs = LZ4F_INIT_PREFERENCES;
+    size_t ends[8] = { 0 };
+    size_t capacity, frameSize;
+    unsigned char* frame;
+    unsigned corrupted;
+    UT_fillNoise(src + blockSize, blockSize);
+    prefs.frameInfo.blockSizeID = LZ4F_max64KB;
+    prefs.frameInfo.blockChecksumFlag = LZ4F_blockChecksumEnabled;
+    prefs.frameInfo.contentChecksumFlag = LZ4F_contentChecksumEnabled;
+    capacity = LZ4F_compressFrameBound(srcSize, &prefs);
+    frame = (unsigned char*)UT_malloc(capacity);
+    frameSize = LZ4F_OK(LZ4F_compressFrame(frame, capacity, src, srcSize, &prefs));
+    ASSERT_EQ(frameElementEnds(ends, ARRAY_SIZE(ends), frame, frameSize), 6);   /* header, 3 blocks, endMark, checksum */
+
+    for (corrupted = 0; corrupted < 3; corrupted++) {   /* checksum of : compressed block, uncompressed block, content */
+        size_t const crcPos = (corrupted == 2) ? frameSize - 1 : ends[corrupted + 1] - 1;
+        LZ4F_errorCodes const expected = (corrupted == 2) ? LZ4F_ERROR_contentChecksum_invalid : LZ4F_ERROR_blockChecksum_invalid;
+        LZ4F_decompressOptions_t dOpt;
+        size_t srcLen = frameSize, dstLen = srcSize, r;
+        frame[crcPos] = (unsigned char)(frame[crcPos] ^ 1);
+
+        /* skip only the block checksum : content checksum still enforced */
+        memset(&dOpt, 0, sizeof(dOpt));
+        dOpt.blockChecksumVerification = LZ4F_skipChecksum;
+        LZ4F_resetDecompressionContext(dctx);
+        r = LZ4F_decompress(dctx, decoded, &dstLen, frame, &srcLen, &dOpt);
+        if (corrupted == 2) {   /* content checksum corruption is still detected */
+            ASSERT_MSG(LZ4F_getErrorCode(r) == expected,
+                       "block-only skip, checksum %u : %s", corrupted,
+                       LZ4F_isError(r) ? LZ4F_getErrorName(r) : "corruption not detected");
+        } else {   /* block checksum corruption is ignored, frame fully decodes */
+            ASSERT_MSG(r == 0 && srcLen == frameSize && dstLen == srcSize
+                       && !memcmp(decoded, src, srcSize),
+                       "block-only skip, checksum %u : %s", corrupted,
+                       LZ4F_isError(r) ? LZ4F_getErrorName(r) : "not skipped");
+        }
+
+        /* skip only the content checksum : block checksums still enforced */
+        memset(&dOpt, 0, sizeof(dOpt));
+        dOpt.contentChecksumVerification = LZ4F_skipChecksum;
+        srcLen = frameSize;
+        dstLen = srcSize;
+        LZ4F_resetDecompressionContext(dctx);
+        r = LZ4F_decompress(dctx, decoded, &dstLen, frame, &srcLen, &dOpt);
+        if (corrupted == 2) {   /* content checksum corruption is ignored */
+            ASSERT_MSG(r == 0 && srcLen == frameSize && dstLen == srcSize
+                       && !memcmp(decoded, src, srcSize),
+                       "content-only skip, checksum %u : %s", corrupted,
+                       LZ4F_isError(r) ? LZ4F_getErrorName(r) : "not skipped");
+        } else {   /* block checksum corruption is still detected */
+            ASSERT_MSG(LZ4F_getErrorCode(r) == expected,
+                       "content-only skip, checksum %u : %s", corrupted,
+                       LZ4F_isError(r) ? LZ4F_getErrorName(r) : "corruption not detected");
+        }
+
+        /* skipping both individually is equivalent to skipChecksums */
+        memset(&dOpt, 0, sizeof(dOpt));
+        dOpt.blockChecksumVerification = LZ4F_skipChecksum;
+        dOpt.contentChecksumVerification = LZ4F_skipChecksum;
+        srcLen = frameSize;
+        dstLen = srcSize;
+        LZ4F_resetDecompressionContext(dctx);
+        r = LZ4F_decompress(dctx, decoded, &dstLen, frame, &srcLen, &dOpt);
+        ASSERT_MSG(r == 0 && srcLen == frameSize && dstLen == srcSize && !memcmp(decoded, src, srcSize),
+                   "both skipped, checksum %u : %s", corrupted,
+                   LZ4F_isError(r) ? LZ4F_getErrorName(r) : "not skipped");
+
+        /* default options verify everything and reject the corruption */
+        srcLen = frameSize;
+        dstLen = srcSize;
+        LZ4F_resetDecompressionContext(dctx);
+        r = LZ4F_decompress(dctx, decoded, &dstLen, frame, &srcLen, NULL);
+        ASSERT_MSG(LZ4F_getErrorCode(r) == expected,
+                   "default verify, checksum %u : %s", corrupted,
+                   LZ4F_isError(r) ? LZ4F_getErrorName(r) : "corruption not detected");
+
+        frame[crcPos] = (unsigned char)(frame[crcPos] ^ 1);
+    }
+
+    /* unknown values are parameter errors and consume no input */
+    {   unsigned field;
+        for (field = 0; field < 2; field++) {
+            unsigned value;
+            for (value = 2; value <= 5; value++) {
+                LZ4F_decompressOptions_t dOpt;
+                size_t srcLen = frameSize, dstLen = srcSize, r;
+                memset(&dOpt, 0, sizeof(dOpt));
+                if (field == 0) dOpt.blockChecksumVerification = value;
+                else            dOpt.contentChecksumVerification = value;
+                LZ4F_resetDecompressionContext(dctx);
+                r = LZ4F_decompress(dctx, decoded, &dstLen, frame, &srcLen, &dOpt);
+                ASSERT_MSG(LZ4F_getErrorCode(r) == LZ4F_ERROR_parameter_invalid,
+                           "field %u value %u : %s", field, value,
+                           LZ4F_isError(r) ? LZ4F_getErrorName(r) : "invalid value accepted");
+                ASSERT_EQ(srcLen, 0);
+                ASSERT_EQ(dstLen, 0);
+            }
+        }
+    }
+}
+
+/* a selective skip set during the frame remains active until its end,
+ * even when later calls pass default options (streaming semantics) */
+TEST(decompress_skipChecksums_persists)
+{
+    size_t const blockSize = 64 KB;
+    size_t const srcSize = 2 * blockSize;
+    char* const src = (char*)UT_sample(srcSize);
+    char* const decoded = (char*)UT_malloc(srcSize);
+    LZ4F_dctx* const dctx = newDctx();
+    LZ4F_preferences_t prefs = LZ4F_INIT_PREFERENCES;
+    size_t capacity, frameSize, pos = 0, dPos = 0, r;
+    unsigned char* frame;
+    LZ4F_decompressOptions_t dOpt;
+    prefs.frameInfo.blockSizeID = LZ4F_max64KB;
+    prefs.frameInfo.blockChecksumFlag = LZ4F_blockChecksumEnabled;
+    prefs.frameInfo.contentChecksumFlag = LZ4F_contentChecksumEnabled;
+    capacity = LZ4F_compressFrameBound(srcSize, &prefs);
+    frame = (unsigned char*)UT_malloc(capacity);
+    frameSize = LZ4F_OK(LZ4F_compressFrame(frame, capacity, src, srcSize, &prefs));
+
+    /* corrupt the content checksum : skipping it on the first call only */
+    frame[frameSize - 1] = (unsigned char)(frame[frameSize - 1] ^ 1);
+    LZ4F_resetDecompressionContext(dctx);
+    memset(&dOpt, 0, sizeof(dOpt));
+    dOpt.contentChecksumVerification = LZ4F_skipChecksum;
+    {   size_t srcLen = frameSize, dstLen = blockSize;   /* room for one block only */
+        r = LZ4F_decompress(dctx, decoded, &dstLen, frame, &srcLen, &dOpt);
+        ASSERT(!LZ4F_isError(r));
+        pos += srcLen;
+        dPos += dstLen;
+    }
+    /* subsequent calls carry no options : the skip must still hold */
+    while (r != 0) {
+        size_t srcLen = frameSize - pos, dstLen = srcSize - dPos;
+        r = LZ4F_decompress(dctx, decoded + dPos, &dstLen, frame + pos, &srcLen, NULL);
+        ASSERT_MSG(!LZ4F_isError(r), "persistent content skip : %s", LZ4F_getErrorName(r));
+        pos += srcLen;
+        dPos += dstLen;
+    }
+    ASSERT_EQ(pos, frameSize);
+    ASSERT_EQ(dPos, srcSize);
+    ASSERT_MEMEQ(decoded, src, srcSize);
+    frame[frameSize - 1] = (unsigned char)(frame[frameSize - 1] ^ 1);
+
+    /* same persistence for block checksum skipping, with a corrupted block checksum */
+    {   size_t ends[8] = { 0 };
+        ASSERT_EQ(frameElementEnds(ends, ARRAY_SIZE(ends), frame, frameSize), 5);
+        frame[ends[1] - 1] = (unsigned char)(frame[ends[1] - 1] ^ 1);
+        LZ4F_resetDecompressionContext(dctx);
+        memset(&dOpt, 0, sizeof(dOpt));
+        dOpt.blockChecksumVerification = LZ4F_skipChecksum;
+        pos = 0;
+        dPos = 0;
+        r = 1;
+        {   size_t srcLen = frameSize, dstLen = blockSize;
+            r = LZ4F_decompress(dctx, decoded, &dstLen, frame, &srcLen, &dOpt);
+            ASSERT(!LZ4F_isError(r));
+            pos += srcLen;
+            dPos += dstLen;
+        }
+        while (r != 0) {
+            size_t srcLen = frameSize - pos, dstLen = srcSize - dPos;
+            r = LZ4F_decompress(dctx, decoded + dPos, &dstLen, frame + pos, &srcLen, NULL);
+            ASSERT_MSG(!LZ4F_isError(r), "persistent block skip : %s", LZ4F_getErrorName(r));
+            pos += srcLen;
+            dPos += dstLen;
+        }
+        ASSERT_EQ(pos, frameSize);
+        ASSERT_EQ(dPos, srcSize);
+        ASSERT_MEMEQ(decoded, src, srcSize);
+        frame[ends[1] - 1] = (unsigned char)(frame[ends[1] - 1] ^ 1);
+    }
+}
+
 
 
 /*-************************************

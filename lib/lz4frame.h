@@ -168,6 +168,17 @@ typedef enum {
     LZ4F_blockChecksumEnabled
 } LZ4F_blockChecksum_t;
 
+/* Selective checksum skipping for LZ4F_decompressOptions_t.
+ * Checksum verification protects against transmission corruption :
+ * block checksums cover each block, the content checksum covers the whole frame.
+ * A receiver that already verifies content by other means may disable either
+ * one individually; checksums that are not skipped are still verified, and a
+ * mismatch makes LZ4F_decompress() fail. */
+typedef enum {
+    LZ4F_verifyChecksum=0,   /* verify the checksum, if present in the frame (default) */
+    LZ4F_skipChecksum        /* do not calculate nor verify the checksum, to save CPU time */
+} LZ4F_checksumVerification_t;
+
 typedef enum {
     LZ4F_frame=0,
     LZ4F_skippableFrame
@@ -479,9 +490,18 @@ typedef struct {
                            * This optimization skips internal storage operations.
                            * Once set, this pledge must remain valid up to the end of current frame. */
   unsigned skipChecksums; /* disable checksum calculation and verification, even when one is present in frame, to save CPU time.
-                           * Setting this option to 1 once disables all checksums for the rest of the frame. */
-  unsigned reserved1;     /* must be set to zero for forward compatibility */
-  unsigned reserved0;     /* idem */
+                           * Setting this option to 1 once disables all checksums for the rest of the frame.
+                           * Deprecated in favor of @blockChecksumVerification / @contentChecksumVerification,
+                           * which allow skipping block and content checksums independently.
+                           * Any non-0 value is equivalent to LZ4F_skipChecksum for both checksums. */
+  unsigned blockChecksumVerification;   /* LZ4F_verifyChecksum (default) or LZ4F_skipChecksum.
+                                         * LZ4F_skipChecksum disables block checksum verification for the rest
+                                         * of the frame, independently of the content checksum.
+                                         * Any other value makes LZ4F_decompress() return LZ4F_ERROR_parameter_invalid. */
+  unsigned contentChecksumVerification; /* LZ4F_verifyChecksum (default) or LZ4F_skipChecksum.
+                                         * LZ4F_skipChecksum disables content checksum verification for the rest
+                                         * of the frame, independently of block checksums.
+                                         * Any other value makes LZ4F_decompress() return LZ4F_ERROR_parameter_invalid. */
 } LZ4F_decompressOptions_t;
 
 
